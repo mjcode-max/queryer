@@ -1,0 +1,301 @@
+use anyhow::{anyhow, Result};
+use polars::prelude::*;
+use sqlparser::ast::{
+    BinaryOperator as SqlBinaryOperator, Expr as SqlExpr, Offset as SqlOffset, OrderBy,
+    OrderByKind, Select, SelectItem, SetExpr, Statement, TableFactor, TableWithJoins,
+    Value as SqlValue,
+};
+
+/// 解析出来的 SQL
+pub struct Sql<'a> {
+    pub(crate) selection: Vec<Expr>,
+    pub(crate) condition: Option<Expr>,
+    pub(crate) source: &'a str,
+    pub(crate) order_by: Vec<(String, bool)>,
+    pub(crate) offset: Option<i64>,
+    pub(crate) limit: Option<usize>,
+}
+
+// 因为 Rust trait 的孤儿规则，我们如果要想对已有的类型实现已有的 trait，
+// 需要简单包装一下
+
+pub struct Expression(pub(crate) Box<SqlExpr>);
+pub struct Operation(pub(crate) SqlBinaryOperator);
+pub struct Projection<'a>(pub(crate) &'a SelectItem);
+pub struct Source<'a>(pub(crate) &'a [TableWithJoins]);
+pub struct Order<'a>(pub(crate) &'a sqlparser::ast::OrderByExpr);
+pub struct Offset<'a>(pub(crate) &'a SqlOffset);
+pub struct Limit<'a>(pub(crate) &'a SqlExpr);
+pub struct Value(pub(crate) SqlValue);
+
+/// 把 SqlParser 解析出来的 Statement 转换成我们需要的结构
+impl<'a> TryFrom<&'a Statement> for Sql<'a> {
+    type Error = anyhow::Error;
+
+    fn try_from(sql: &'a Statement) -> Result<Self, Self::Error> {
+        match sql {
+            // 目前我们只关心 query (select ... from ... where ...)
+            Statement::Query(q) => {
+                // 处理 limit 和 offset - 新版 sqlparser 使用 limit_clause
+                let (limit_expr, offset_val): (Option<&SqlExpr>, Option<i64>) = match &q
+                    .limit_clause
+                {
+                    Some(sqlparser::ast::LimitClause::LimitOffset { limit, offset, .. }) => {
+                        let offset_i64 = offset.as_ref().map(|o| Offset(o).into());
+                        (limit.as_ref(), offset_i64)
+                    }
+                    Some(sqlparser::ast::LimitClause::OffsetCommaLimit {
+                        offset, limit, ..
+                    }) => {
+                        // 在这种情况下 offset 是 Expr 类型
+                        let offset_i64 = match offset {
+                            SqlExpr::Value(v) => {
+                                if let SqlValue::Number(n, _) = v.clone().into() {
+                                    Some(n.parse().unwrap_or(0))
+                                } else {
+                                    Some(0)
+                                }
+                            }
+                            _ => Some(0),
+                        };
+                        (Some(limit), offset_i64)
+                    }
+                    None => (None, None),
+                };
+
+                let Select {
+                    from: table_with_joins,
+                    selection: where_clause,
+                    projection,
+
+                    group_by: _,
+                    ..
+                } = match &*q.body {
+                    SetExpr::Select(statement) => statement.as_ref(),
+                    _ => return Err(anyhow!("We only support Select Query at the moment")),
+                };
+
+                let source = Source(table_with_joins).try_into()?;
+
+                let condition = match where_clause {
+                    Some(expr) => Some(Expression(Box::new(expr.to_owned())).try_into()?),
+                    None => None,
+                };
+
+                let mut selection = Vec::with_capacity(8);
+                for p in projection {
+                    let expr = Projection(p).try_into()?;
+                    selection.push(expr);
+                }
+
+                // 处理 order by - 新版 sqlparser 使用 OrderBy 结构
+                let mut order_by_vec = Vec::new();
+                if let Some(OrderBy {
+                    kind: OrderByKind::Expressions(exprs),
+                    ..
+                }) = &q.order_by
+                {
+                    for expr in exprs {
+                        order_by_vec.push(Order(expr).try_into()?);
+                    }
+                }
+
+                let offset = offset_val;
+                let limit = limit_expr.map(|v| Limit(v).into());
+
+                Ok(Sql {
+                    selection,
+                    condition,
+                    source,
+                    order_by: order_by_vec,
+                    offset,
+                    limit,
+                })
+            }
+            _ => Err(anyhow!("We only support Query at the moment")),
+        }
+    }
+}
+
+/// 把 SqlParser 的 Expr 转换成 DataFrame 的 Expr
+impl TryFrom<Expression> for Expr {
+    type Error = anyhow::Error;
+
+    fn try_from(expr: Expression) -> Result<Self, Self::Error> {
+        match *expr.0 {
+            SqlExpr::BinaryOp { left, op, right } => Ok(Expr::BinaryExpr {
+                left: Arc::new(Expression(left).try_into()?),
+                op: Operation(op).try_into()?,
+                right: Arc::new(Expression(right).try_into()?),
+            }),
+            SqlExpr::Wildcard(_) => Ok(Self::Wildcard),
+            SqlExpr::IsNull(expr) => {
+                let inner: Expr = Expression(expr).try_into()?;
+                Ok(inner.is_null())
+            }
+            SqlExpr::IsNotNull(expr) => {
+                let inner: Expr = Expression(expr).try_into()?;
+                Ok(inner.is_not_null())
+            }
+            SqlExpr::Identifier(id) => Ok(Self::Column(PlSmallStr::from(id.value.as_str()))),
+            SqlExpr::Value(v) => Ok(Self::Literal(Value(v.into()).try_into()?)),
+            v => Err(anyhow!("expr {:#?} is not supported", v)),
+        }
+    }
+}
+
+/// 把 SqlParser 的 BinaryOperator 转换成 DataFrame 的 Operator
+impl TryFrom<Operation> for Operator {
+    type Error = anyhow::Error;
+
+    fn try_from(op: Operation) -> Result<Self, Self::Error> {
+        match op.0 {
+            SqlBinaryOperator::Plus => Ok(Self::Plus),
+            SqlBinaryOperator::Minus => Ok(Self::Minus),
+            SqlBinaryOperator::Multiply => Ok(Self::Multiply),
+            SqlBinaryOperator::Divide => Ok(Self::Divide),
+            SqlBinaryOperator::Modulo => Ok(Self::Modulus),
+            SqlBinaryOperator::Gt => Ok(Self::Gt),
+            SqlBinaryOperator::Lt => Ok(Self::Lt),
+            SqlBinaryOperator::GtEq => Ok(Self::GtEq),
+            SqlBinaryOperator::LtEq => Ok(Self::LtEq),
+            SqlBinaryOperator::Eq => Ok(Self::Eq),
+            SqlBinaryOperator::NotEq => Ok(Self::NotEq),
+            SqlBinaryOperator::And => Ok(Self::And),
+            SqlBinaryOperator::Or => Ok(Self::Or),
+            v => Err(anyhow!("Operator {} is not supported", v)),
+        }
+    }
+}
+
+/// 把 SqlParser 的 SelectItem 转换成 DataFrame 的 Expr
+impl<'a> TryFrom<Projection<'a>> for Expr {
+    type Error = anyhow::Error;
+
+    fn try_from(p: Projection<'a>) -> Result<Self, Self::Error> {
+        match p.0 {
+            SelectItem::UnnamedExpr(SqlExpr::Identifier(id)) => Ok(col(id.to_string())),
+            SelectItem::ExprWithAlias {
+                expr: SqlExpr::Identifier(id),
+                alias,
+            } => Ok(Expr::Alias(
+                Arc::new(Expr::Column(PlSmallStr::from(id.to_string().as_str()))),
+                PlSmallStr::from(alias.to_string().as_str()),
+            )),
+            SelectItem::QualifiedWildcard(v, _) => Ok(col(v.to_string())),
+            SelectItem::Wildcard(_) => Ok(col("*")),
+            item => Err(anyhow!("projection {} not supported", item)),
+        }
+    }
+}
+
+impl<'a> TryFrom<Source<'a>> for &'a str {
+    type Error = anyhow::Error;
+
+    fn try_from(source: Source<'a>) -> Result<Self, Self::Error> {
+        if source.0.len() != 1 {
+            return Err(anyhow!("We only support single data source at the moment"));
+        }
+
+        let table = &source.0[0];
+        if !table.joins.is_empty() {
+            return Err(anyhow!("We do not support joint data source at the moment"));
+        }
+
+        match &table.relation {
+            TableFactor::Table { name, .. } => {
+                // 获取表名的字符串
+                let first = name.0.first().unwrap();
+                Ok(first.as_ident().map(|i| i.value.as_str()).unwrap_or(""))
+            }
+            _ => Err(anyhow!("We only support table")),
+        }
+    }
+}
+
+/// 把 SqlParser 的 order by expr 转换成 (列名, 排序方法)
+impl<'a> TryFrom<Order<'a>> for (String, bool) {
+    type Error = anyhow::Error;
+
+    fn try_from(o: Order) -> Result<Self, Self::Error> {
+        let name = match &o.0.expr {
+            SqlExpr::Identifier(id) => id.to_string(),
+            expr => {
+                return Err(anyhow!(
+                    "We only support identifier for order by, got {}",
+                    expr
+                ))
+            }
+        };
+
+        Ok((name, !o.0.options.asc.unwrap_or(true)))
+    }
+}
+
+/// 把 SqlParser 的 offset expr 转换成 i64
+impl<'a> From<Offset<'a>> for i64 {
+    fn from(offset: Offset) -> Self {
+        match &offset.0.value {
+            SqlExpr::Value(v) => {
+                if let SqlValue::Number(n, _) = v.clone().into() {
+                    n.parse().unwrap_or(0)
+                } else {
+                    0
+                }
+            }
+            _ => 0,
+        }
+    }
+}
+
+/// 把 SqlParser 的 Limit expr 转换成 usize
+impl<'a> From<Limit<'a>> for usize {
+    fn from(l: Limit<'a>) -> Self {
+        match l.0 {
+            SqlExpr::Value(v) => {
+                if let SqlValue::Number(n, _) = v.clone().into() {
+                    n.parse().unwrap_or(usize::MAX)
+                } else {
+                    usize::MAX
+                }
+            }
+            _ => usize::MAX,
+        }
+    }
+}
+
+/// 把 SqlParser 的 value 转换成 DataFrame 支持的 LiteralValue
+impl TryFrom<Value> for LiteralValue {
+    type Error = anyhow::Error;
+    fn try_from(v: Value) -> Result<Self, Self::Error> {
+        match v.0 {
+            SqlValue::Number(v, _) => Ok(LiteralValue::Float64(v.parse().unwrap())),
+            SqlValue::Boolean(v) => Ok(LiteralValue::Boolean(v)),
+            SqlValue::Null => Ok(LiteralValue::Null),
+            v => Err(anyhow!("Value {} is not supported", v)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TyrDialect;
+    use sqlparser::parser::Parser;
+
+    #[test]
+    fn parse_sql_works() {
+        let url = "http://abc.xyz/abc?a=1&b=2";
+        let sql = format!(
+            "select a, b, c from {} where a=1 order by c desc limit 5 offset 10",
+            url
+        );
+        let statement = &Parser::parse_sql(&TyrDialect, sql.as_ref()).unwrap()[0];
+        let sql: Sql = statement.try_into().unwrap();
+        assert_eq!(sql.source, url);
+        assert_eq!(sql.limit, Some(5));
+        assert_eq!(sql.offset, Some(10));
+        assert_eq!(sql.order_by, vec![("c".into(), true)]);
+        assert_eq!(sql.selection, vec![col("a"), col("b"), col("c")]);
+    }
+}
